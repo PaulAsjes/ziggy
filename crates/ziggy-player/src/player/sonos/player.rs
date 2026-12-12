@@ -123,6 +123,9 @@ struct Seen {
     track_uri: Option<String>,
     /// Whether the song told to the core came with its name.
     track_named: bool,
+    /// Whether the last check could read the playing song. While it can, the check alone says
+    /// which song is playing: an event, coming late, may name one it has already moved past.
+    checks_see_songs: bool,
     playing: bool,
     /// The transport state last told to the core ("PLAYING", "PAUSED_PLAYBACK", ...).
     state: Option<String>,
@@ -181,7 +184,11 @@ async fn run(
                 event = av_events.next() => match event {
                     Some(Ok(vars)) => {
                         if let Some(xml) = vars.get("LastChange") {
-                            on_transport(&protocol::parse_transport_change(xml), &base, &mut seen, &send);
+                            let change = protocol::parse_transport_change(xml);
+                            if on_transport(&change, Report::Event, &base, &mut seen, &send) {
+                                // It names another song: ask the speaker which one plays now.
+                                position_tick.reset_immediately();
+                            }
                         }
                     }
                     _ => break true,
@@ -253,8 +260,11 @@ fn on_position(
     seen: &mut Seen,
     send: &impl Fn(PlayerUpdate),
 ) {
+    seen.checks_see_songs = info
+        .as_ref()
+        .is_some_and(|(change, _)| change.track_didl.is_some());
     if let Some((change, position_ms)) = info {
-        on_transport(&change, base, seen, send);
+        on_transport(&change, Report::Check, base, seen, send);
         if let Some(position_ms) = position_ms
             && position_ms != seen.position_ms
         {
@@ -294,29 +304,48 @@ fn set_state(state: Option<&str>, seen: &mut Seen, send: &impl Fn(PlayerUpdate))
     }
 }
 
+/// Where a transport change came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Report {
+    /// The one-second check: what the speaker says now.
+    Check,
+    /// A UPnP event, which can be many seconds old.
+    Event,
+}
+
+/// Tells the core what a transport change says. True when an event named a song other than
+/// the one shown while checks can read songs: it was left out, and a check should run now.
 fn on_transport(
     change: &protocol::TransportChange,
+    from: Report,
     base: &str,
     seen: &mut Seen,
     send: &impl Fn(PlayerUpdate),
-) {
-    if let Some(duration) = change.duration_ms {
-        seen.duration_ms = duration;
-    }
-    if let Some(didl) = &change.track_didl
-        && let Some(track) =
-            protocol::parse_track_didl(didl, change.track_uri.as_deref(), seen.duration_ms, base)
-    {
-        let new_song = seen.track_uri.as_deref() != Some(track.uri.as_str());
-        // The same song again only matters when its name was missing and has now come.
-        let named_now = !seen.track_named && !track.name.is_empty();
-        if new_song || named_now {
-            if new_song {
-                seen.position_ms = 0;
+) -> bool {
+    let duration_ms = change.duration_ms.unwrap_or(seen.duration_ms);
+    let track = change.track_didl.as_deref().and_then(|didl| {
+        protocol::parse_track_didl(didl, change.track_uri.as_deref(), duration_ms, base)
+    });
+    let new_song = track
+        .as_ref()
+        .is_some_and(|t| seen.track_uri.as_deref() != Some(t.uri.as_str()));
+    // A late event can bring back a song the check has moved past; only the check says
+    // which song plays. An event can still name the song shown, or stand in when checks
+    // can't read songs.
+    let stale = from == Report::Event && seen.checks_see_songs && new_song;
+    if !stale {
+        seen.duration_ms = duration_ms;
+        if let Some(track) = track {
+            // The same song again only matters when its name was missing and has now come.
+            let named_now = !seen.track_named && !track.name.is_empty();
+            if new_song || named_now {
+                if new_song {
+                    seen.position_ms = 0;
+                }
+                seen.track_uri = Some(track.uri.clone());
+                seen.track_named = !track.name.is_empty();
+                send(PlayerUpdate::TrackChanged(track));
             }
-            seen.track_uri = Some(track.uri.clone());
-            seen.track_named = !track.name.is_empty();
-            send(PlayerUpdate::TrackChanged(track));
         }
     }
     if let Some(mode) = &change.play_mode {
@@ -327,6 +356,7 @@ fn on_transport(
     if change.state.is_some() && change.state != seen.state {
         set_state(change.state.as_deref(), seen, send);
     }
+    stale
 }
 
 /// Passes a result through, logging which step of a Sonos command failed.
@@ -524,11 +554,19 @@ mod tests {
         }
 
         fn event(&mut self, info: HashMap<String, String>) -> Vec<PlayerUpdate> {
+            self.event_asks_for_check(info).0
+        }
+
+        /// What the core heard from an event, and whether the event asked for a check now.
+        fn event_asks_for_check(
+            &mut self,
+            info: HashMap<String, String>,
+        ) -> (Vec<PlayerUpdate>, bool) {
             let heard = &self.heard;
             let send = |u| heard.borrow_mut().push(u);
             let (change, _) = protocol::parse_position_info(&info);
-            on_transport(&change, BASE, &mut self.seen, &send);
-            heard.take()
+            let check_now = on_transport(&change, Report::Event, BASE, &mut self.seen, &send);
+            (heard.take(), check_now)
         }
     }
 
@@ -615,5 +653,32 @@ mod tests {
             1
         );
         assert!(songs(&p.poll(position_info("A1", "One", "0:00:01"), "PLAYING")).is_empty());
+    }
+
+    #[test]
+    fn a_late_event_never_brings_back_a_song_already_passed() {
+        let mut p = Polls::new();
+        // Quick skips: the checks see A, B, then C.
+        for (id, name) in [("A1", "One"), ("B2", "Two"), ("C3", "Three")] {
+            p.poll(position_info(id, name, "0:00:01"), "PLAYING");
+        }
+        // B's event arrives late.
+        let (heard, check_now) = p.event_asks_for_check(position_info("B2", "Two", "0:00:01"));
+        assert!(songs(&heard).is_empty(), "the screen stays on C");
+        assert!(check_now, "a check runs now to confirm");
+        assert_eq!(p.seen.track_uri.as_deref(), Some("spotify:track:C3"));
+        // The check still says C: nothing new.
+        assert!(songs(&p.poll(position_info("C3", "Three", "0:00:02"), "PLAYING")).is_empty());
+    }
+
+    #[test]
+    fn events_name_songs_when_checks_cant_read_them() {
+        let mut p = Polls::new();
+        let mut blind = position_info("A1", "One", "0:00:05");
+        blind.insert("TrackMetaData".into(), "NOT_IMPLEMENTED".into());
+        assert!(songs(&p.poll(blind, "PLAYING")).is_empty());
+        let (heard, check_now) = p.event_asks_for_check(position_info("B2", "Two", "0:00:00"));
+        assert_eq!(songs(&heard), [("spotify:track:B2".into(), "Two".into())]);
+        assert!(!check_now);
     }
 }
